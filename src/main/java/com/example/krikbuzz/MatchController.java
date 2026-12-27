@@ -44,6 +44,12 @@ public class MatchController {
 		return Map.of("balls", ballService.findSince(matchId, since));
 	}
 
+	@GetMapping("/api/matches/{matchId}/innings-summary")
+	public Map<String, Object> inningsSummary(@PathVariable String matchId) {
+		requireMatch(matchId);
+		return ballService.inningsSummary(matchId);
+	}
+
 	@GetMapping("/api/matches/{matchId}/commentary")
 	public Map<String, Object> commentary(
 			@PathVariable String matchId,

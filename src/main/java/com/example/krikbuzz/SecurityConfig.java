@@ -19,7 +19,8 @@ public class SecurityConfig {
 				.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
 				.authorizeHttpRequests(auth -> auth
 						.requestMatchers(HttpMethod.GET, "/api/health", "/api/matches", "/api/matches/*/balls",
-								"/api/matches/*/commentary", "/api/matches/*/leaderboard", "/api/matches/*/chat").permitAll()
+								"/api/matches/*/innings-summary", "/api/matches/*/commentary",
+								"/api/matches/*/leaderboard", "/api/matches/*/chat").permitAll()
 						.requestMatchers(HttpMethod.POST, "/api/auth/signup", "/api/auth/login").permitAll()
 						.requestMatchers(HttpMethod.POST, "/api/matches/*/simulate").hasRole("ADMIN")
 						.requestMatchers("/api/**").authenticated()

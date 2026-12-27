@@ -144,10 +144,25 @@ public class BallService {
 
 	public List<Map<String, Object>> findSince(String matchId, long since, int limit) {
 		List<Map<String, Object>> balls = jdbc.query("""
+				WITH innings_balls AS (
+					SELECT b.*,
+					       SUM(runs) OVER (PARTITION BY match_id, cycle, innings ORDER BY seq) AS score,
+					       SUM(CASE WHEN wicket THEN 1 ELSE 0 END)
+					           OVER (PARTITION BY match_id, cycle, innings ORDER BY seq) AS wickets,
+					       SUM(CASE WHEN legal_delivery THEN 1 ELSE 0 END)
+					           OVER (PARTITION BY match_id, cycle, innings ORDER BY seq) AS legal_balls
+					FROM balls b WHERE match_id = ?
+				)
 				SELECT seq, innings, over_number AS "over", ball_number AS ball, batter, non_striker,
 				       bowler, runs, batter_runs, extras, extra_type, legal_delivery, wicket,
-				       description, cycle, next_striker, next_non_striker, created_at
-				FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq LIMIT ?
+				       description, cycle, next_striker, next_non_striker, created_at,
+				       score, wickets, legal_balls,
+				       CASE WHEN innings = 2 THEN COALESCE((
+				           SELECT SUM(first_innings.runs) FROM balls first_innings
+				           WHERE first_innings.match_id = innings_balls.match_id
+				             AND first_innings.cycle = innings_balls.cycle AND first_innings.innings = 1
+				       ), 0) + 1 ELSE 0 END AS target
+				FROM innings_balls WHERE match_id = ? AND seq > ? ORDER BY seq LIMIT ?
 				""", (rs, rowNum) -> Map.ofEntries(
 				Map.entry("type", "ball"),
 				Map.entry("seq", rs.getLong("seq")),
@@ -167,8 +182,13 @@ public class BallService {
 				Map.entry("cycle", rs.getInt("cycle")),
 				Map.entry("nextStriker", rs.getString("next_striker")),
 				Map.entry("nextNonStriker", rs.getString("next_non_striker")),
+				Map.entry("score", rs.getLong("score")),
+				Map.entry("wickets", rs.getInt("wickets")),
+				Map.entry("overs", rs.getInt("legal_balls") / 6 + "." + rs.getInt("legal_balls") % 6),
+				Map.entry("runRate", runRate(rs.getLong("score"), rs.getInt("legal_balls"))),
+				Map.entry("target", rs.getLong("target")),
 				Map.entry("createdAt", rs.getTimestamp("created_at").toInstant().toString())),
-				matchId, since, limit);
+				matchId, matchId, since, limit);
 		List<CommentaryFacts> facts = balls.stream()
 				.map(ball -> commentaryFacts(ball))
 				.toList();
@@ -252,6 +272,46 @@ public class BallService {
 				Map.entry("nextPredictionCycle", state.cycle()),
 				Map.entry("nextPredictionInnings", state.innings()),
 				Map.entry("nextPredictionOver", nextPredictionOver(matchId, state)));
+	}
+
+	public Map<String, Object> inningsSummary(String matchId) {
+		List<Map<String, Object>> latestBalls = jdbc.queryForList("""
+				SELECT cycle, innings FROM balls WHERE match_id = ? ORDER BY seq DESC LIMIT 1
+				""", matchId);
+		int cycle = latestBalls.isEmpty() ? 0 : ((Number) latestBalls.getFirst().get("cycle")).intValue();
+		int innings = latestBalls.isEmpty() ? 1 : ((Number) latestBalls.getFirst().get("innings")).intValue();
+		InningsTotals totals = totals(matchId, cycle, innings);
+		int foursAndSixes[] = jdbc.queryForObject("""
+				SELECT COALESCE(SUM(CASE WHEN batter_runs = 4 THEN 1 ELSE 0 END), 0) AS fours,
+				       COALESCE(SUM(CASE WHEN batter_runs = 6 THEN 1 ELSE 0 END), 0) AS sixes
+				FROM balls WHERE match_id = ? AND cycle = ? AND innings = ?
+				""", (rs, rowNum) -> new int[] {rs.getInt("fours"), rs.getInt("sixes")},
+				matchId, cycle, innings);
+		List<Map<String, Object>> topDeliveries = jdbc.queryForList("""
+				SELECT runs, batter, over_number, ball_number
+				FROM balls WHERE match_id = ? AND cycle = ? AND innings = ?
+				ORDER BY runs DESC, seq ASC LIMIT 1
+				""", matchId, cycle, innings);
+
+		String topDelivery = topDeliveries.isEmpty()
+				? "No delivery has been bowled yet"
+				: topDeliveries.getFirst().get("runs") + " runs by " + topDeliveries.getFirst().get("batter")
+						+ " at " + topDeliveries.getFirst().get("over_number") + "."
+						+ topDeliveries.getFirst().get("ball_number");
+		String boundaries = foursAndSixes[0] + " fours, " + foursAndSixes[1] + " sixes";
+		if (foursAndSixes[0] == 0 && foursAndSixes[1] == 0) boundaries = "No boundaries yet";
+		String wickets = totals.wickets() == 0 ? "No wickets lost yet" : totals.wickets() + " wickets lost";
+
+		return Map.of(
+				"cycle", cycle,
+				"innings", innings,
+				"runs", totals.runs(),
+				"wickets", totals.wickets(),
+				"overs", totals.legalBalls() / 6 + "." + totals.legalBalls() % 6,
+				"highlights", List.of(
+						Map.of("label", "Top-scoring delivery", "value", topDelivery),
+						Map.of("label", "Boundaries", "value", boundaries),
+						Map.of("label", "Wickets", "value", wickets)));
 	}
 
 	private int nextPredictionOver(String matchId, InningsState state) {

@@ -8,6 +8,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.redis.connection.Message;
+import org.springframework.data.redis.connection.MessageListener;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,7 +21,7 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 @Component
-public class WebSocketHub {
+public class WebSocketHub implements MessageListener {
 	private static final Logger logger = LoggerFactory.getLogger(WebSocketHub.class);
 	private static final int CLIENT_QUEUE_CAPACITY = 4096;
 	private static final int PENDING_REPLAY_CAPACITY = 8192;
@@ -25,9 +29,16 @@ public class WebSocketHub {
 
 	private final ConcurrentHashMap<String, Client> clients = new ConcurrentHashMap<>();
 	private final ObjectMapper objectMapper;
+	private final StringRedisTemplate redis;
+	private final ObjectProvider<BallService> ballServiceProvider;
 
-	public WebSocketHub(ObjectMapper objectMapper) {
+	public WebSocketHub(
+			ObjectMapper objectMapper,
+			StringRedisTemplate redis,
+			ObjectProvider<BallService> ballServiceProvider) {
 		this.objectMapper = objectMapper;
+		this.redis = redis;
+		this.ballServiceProvider = ballServiceProvider;
 	}
 
 	public void subscribe(WebSocketSession session, String matchId, long since, BallService ballService) {
@@ -38,21 +49,47 @@ public class WebSocketHub {
 	}
 
 	public void publish(String matchId, Map<String, Object> ball) {
-		publishJson(matchId, ball, true);
+		publishJson(matchId, ball);
 	}
 
 	public void publishEvent(String matchId, Map<String, Object> event) {
-		publishJson(matchId, event, false);
+		publishJson(matchId, event);
 	}
 
-	private void publishJson(String matchId, Map<String, Object> event, boolean sequenceBall) {
+	private void publishJson(String matchId, Map<String, Object> event) {
 		String json;
 		try {
-			json = objectMapper.writeValueAsString(event);
+			Map<String, Object> envelope = new java.util.LinkedHashMap<>(event);
+			envelope.put("matchId", matchId);
+			json = objectMapper.writeValueAsString(envelope);
 		} catch (Exception exception) {
 			logger.error("Could not encode WebSocket event {} for broadcast", event.get("type"), exception);
 			return;
 		}
+		redis.convertAndSend(RedisPubSubConfiguration.EVENTS_CHANNEL, json);
+	}
+
+	@Override
+	public void onMessage(Message message, byte[] pattern) {
+		try {
+			String json = new String(message.getBody(), java.nio.charset.StandardCharsets.UTF_8);
+			Map<String, Object> event = objectMapper.readValue(
+					json, new tools.jackson.core.type.TypeReference<Map<String, Object>>() {});
+			String matchId = (String) event.get("matchId");
+			if (matchId == null) {
+				logger.warn("Ignoring Redis event without a match id");
+				return;
+			}
+			event.remove("matchId");
+			String clientJson = serialize(event);
+			if (clientJson != null) dispatch(matchId, event, clientJson);
+		} catch (Exception exception) {
+			logger.error("Could not decode Redis WebSocket event", exception);
+		}
+	}
+
+	private void dispatch(String matchId, Map<String, Object> event, String json) {
+		boolean sequenceBall = "ball".equals(event.get("type"));
 		for (Client client : clients.values()) {
 			if (!client.matchId.equals(matchId) || client.closed) continue;
 			boolean accepted;
@@ -68,13 +105,40 @@ public class WebSocketHub {
 						}
 						accepted = true;
 					}
+				} else if (sequenceBall) {
+					accepted = enqueueWithBackfill(client, event, json);
 				} else {
-					accepted = sequenceBall
-							? enqueue(client, json, ((Number) event.get("seq")).longValue())
-							: client.outbound.offer(json);
+					accepted = client.outbound.offer(json);
 				}
 			}
 			if (!accepted) disconnect(client);
+		}
+	}
+
+	private boolean enqueueWithBackfill(Client client, Map<String, Object> ball, String json) {
+		long seq = ((Number) ball.get("seq")).longValue();
+		if (seq <= client.lastQueuedSeq) return true;
+		BallService ballService = ballServiceProvider.getObject();
+		while (seq > client.lastQueuedSeq + 1) {
+			var missing = ballService.findSince(client.matchId, client.lastQueuedSeq, REPLAY_PAGE_SIZE);
+			if (missing.isEmpty()) return false;
+			long previousSeq = client.lastQueuedSeq;
+			for (Map<String, Object> replayed : missing) {
+				long replayedSeq = ((Number) replayed.get("seq")).longValue();
+				if (replayedSeq >= seq) break;
+				if (!enqueue(client, serialize(replayed), replayedSeq)) return false;
+			}
+			if (client.lastQueuedSeq == previousSeq) return false;
+		}
+		return enqueue(client, json, seq);
+	}
+
+	private String serialize(Map<String, Object> event) {
+		try {
+			return objectMapper.writeValueAsString(event);
+		} catch (Exception exception) {
+			logger.error("Could not encode a backfilled WebSocket event", exception);
+			return null;
 		}
 	}
 
@@ -107,7 +171,17 @@ public class WebSocketHub {
 					}
 				}
 				if (pending != null) {
-					if (!enqueueReplay(client, pending)) return;
+					String json = serialize(pending);
+					if (json == null) {
+						disconnect(client);
+						return;
+					}
+					synchronized (client) {
+						if (!enqueueWithBackfill(client, pending, json)) {
+							disconnect(client);
+							return;
+						}
+					}
 				} else {
 					client.outbound.put(pendingEvent);
 				}
@@ -145,7 +219,7 @@ public class WebSocketHub {
 
 	private boolean enqueue(Client client, String json, long seq) {
 		if (seq <= client.lastQueuedSeq) return true;
-		if (!client.outbound.offer(json)) return false;
+		if (json == null || !client.outbound.offer(json)) return false;
 		client.lastQueuedSeq = seq;
 		return true;
 	}

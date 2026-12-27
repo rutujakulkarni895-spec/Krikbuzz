@@ -40,28 +40,49 @@ Stop local infrastructure with `docker compose down`. The named database volumes
 
 ## Production on AWS EC2
 
-Install Docker Engine and the Docker Compose plugin on the EC2 instance. Copy the project to the instance, then create and edit the production environment file:
+Install Docker Engine and the Docker Compose plugin on the EC2 instance. Point a DNS A/AAAA record for your public hostname at the instance, allow inbound TCP ports 80 and 443 (and optionally UDP 443 for HTTP/3), copy the project to the instance, then create and edit the environment file:
 
 ```sh
 cp .env.example .env
 ```
 
-Set strong, unique values for `DATABASE_PASSWORD`, `REDIS_PASSWORD`, and `JWT_SECRET` in `.env`. `JWT_SECRET` must be at least 32 bytes. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` if you want to seed an administrator. Set `GEMINI_API_KEY` to enable Gemini-backed commentary, Ask function selection, and chat moderation; it is optional. Do not commit `.env`.
+Set `DOMAIN` to the hostname in DNS and set strong, unique values for `DATABASE_PASSWORD`, `REDIS_PASSWORD`, and `JWT_SECRET`. `JWT_SECRET` must be at least 32 bytes. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` to seed an administrator. `GEMINI_API_KEY` is optional. Never commit `.env`.
 
-Build and start the complete production stack:
+Build and start PostgreSQL, Redis, two application instances, and Caddy:
 
 ```sh
-docker compose -f docker-compose.prod.yml up --build -d
+docker compose -f docker-compose.prod.yml up --build --scale app=2 -d
 docker compose -f docker-compose.prod.yml logs -f app
 ```
 
-The production image builds the React app and Spring Boot serves it on port 8080. Only the app port is published; PostgreSQL and Redis have no published ports and are reachable only inside the Compose network. Configure your EC2 security group to allow only the app port needed by your deployment (or put a TLS reverse proxy in front of it).
+The app and database ports are not published to the host. Caddy proxies HTTP/WebSocket traffic to the app service, obtains and renews the HTTPS certificate, and redirects HTTP to HTTPS. Redis pub/sub fans out committed ball/chat events to both instances, and a Redis lease elects one simulator leader. Browser connections replay saved balls from PostgreSQL after reconnecting.
 
 Stop the production stack without deleting persistent database data:
 
 ```sh
 docker compose -f docker-compose.prod.yml down
 ```
+
+## Test logins
+
+- Fan account: sign up from the web app with an email and password of at least eight characters.
+- Local development admin: `admin@krikbuzz.local` / `local-admin-change-me` from the default `.env.example`, when the admin seeder is enabled. Change both for any shared or deployed environment.
+
+## Feature status
+
+- Live two-innings T20 demo, persistent sequence numbers, detailed scoring, reconnect/replay, and innings highlights.
+- Signup/login, admin-only manual simulation, predictions, leaderboard, moderated chat, grounded Ask, and cached commentary.
+- Two app instances, Redis pub/sub and simulator leadership, mobile-responsive UI, keyboard/screen-reader basics, and Caddy HTTPS are configured.
+
+## Test log
+
+- 2026-12-26: `mvn -B test` — 23 tests passed, 0 failures, against isolated PostgreSQL 17 and Redis 7 containers (Java 21).
+- 2026-12-26: `npm run build` — passed with Node.js 22.
+- 2026-12-26: `docker compose -f docker-compose.prod.yml config --quiet` — passed with temporary validation values.
+
+## AI usage log
+
+- Copilot AI assisted with the Redis fan-out/leader wiring, innings-summary endpoint, accessible UI states, deployment configuration, and documentation. No external service received repository code or credentials. Validation and final test outcomes are recorded above.
 
 ## Match behavior
 

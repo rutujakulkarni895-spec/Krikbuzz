@@ -17,13 +17,18 @@ export default function App() {
   const [balls, setBalls] = useState([]);
   const [error, setError] = useState("");
   const [match, setMatch] = useState(null);
+  const [loading, setLoading] = useState(true);
   const [connection, setConnection] = useState("connecting");
+  const [inningsSummary, setInningsSummary] = useState(null);
+  const [summaryError, setSummaryError] = useState("");
   const [leaderboard, setLeaderboard] = useState([]);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatText, setChatText] = useState("");
   const [predictionBucket, setPredictionBucket] = useState("0-5");
   const [predictionNotice, setPredictionNotice] = useState("");
   const [submittedPrediction, setSubmittedPrediction] = useState("");
+  const retryInitialization = useRef(null);
+  const [summaryLoading, setSummaryLoading] = useState(true);
   const lastSeq = useRef(0);
   const feed = useRef([]);
   const predictionKey = match?.nextPredictionOver
@@ -36,6 +41,7 @@ export default function App() {
     let socket;
     let reconnectTimer;
     let stableTimer;
+    let summaryTimer;
     let backoff = 500;
 
     function connect() {
@@ -92,9 +98,11 @@ export default function App() {
             nonStriker: ball.nextNonStriker,
             runRate: ball.runRate,
             target: ball.target,
-            nextPredictionCycle: ball.nextPredictionCycle,
-            nextPredictionInnings: ball.nextPredictionInnings,
-            nextPredictionOver: ball.nextPredictionOver,
+            ...(ball.nextPredictionCycle === undefined ? {} : {
+              nextPredictionCycle: ball.nextPredictionCycle,
+              nextPredictionInnings: ball.nextPredictionInnings,
+              nextPredictionOver: ball.nextPredictionOver,
+            }),
           }));
         } catch (requestError) {
           setError(requestError.message);
@@ -116,18 +124,20 @@ export default function App() {
 
     async function initialize() {
       try {
-        const [response, leaderboardResponse, chatResponse] = await Promise.all([
+        const [response, leaderboardResponse, chatResponse, summaryResponse] = await Promise.all([
           fetch(`${API}/matches`),
           fetch(`${API}/matches/demo/leaderboard`),
           fetch(`${API}/matches/demo/chat?limit=30`),
+          fetch(`${API}/matches/demo/innings-summary`),
         ]);
-        if (!response.ok || !leaderboardResponse.ok || !chatResponse.ok) {
+        if (!response.ok || !leaderboardResponse.ok || !chatResponse.ok || !summaryResponse.ok) {
           throw new Error("Could not load the live match data.");
         }
-        const [matches, leaderboardData, chatData] = await Promise.all([
+        const [matches, leaderboardData, chatData, summaryData] = await Promise.all([
           response.json(),
           leaderboardResponse.json(),
           chatResponse.json(),
+          summaryResponse.json(),
         ]);
         const demo = matches.find((item) => item.id === "demo");
         if (!demo) throw new Error("Demo match is unavailable.");
@@ -139,8 +149,12 @@ export default function App() {
         const commentaryData = await commentaryResponse.json();
         if (!active) return;
         setMatch(demo);
+        setLoading(false);
         setLeaderboard(leaderboardData);
         setChatMessages(chatData);
+        setInningsSummary(summaryData);
+        setSummaryLoading(false);
+        setSummaryError("");
         const commentaryBySeq = new Map(commentaryData.commentary.map((item) => [item.seq, item.text]));
         feed.current = data.balls.slice(-18).map((ball) => ({
           ...ball,
@@ -149,8 +163,11 @@ export default function App() {
         setBalls([...feed.current].reverse());
         lastSeq.current = feed.current.length ? feed.current[feed.current.length - 1].seq : demo.latestSeq;
         connect();
+        summaryTimer = window.setInterval(refreshInningsSummary, 15000);
       } catch (requestError) {
         if (!active) return;
+        setLoading(false);
+        setSummaryLoading(false);
         setError(requestError.message);
         setConnection("reconnecting");
         const delay = Math.min(30000, Math.round(backoff * (0.8 + Math.random() * 0.4)));
@@ -159,14 +176,34 @@ export default function App() {
       }
     }
 
+    retryInitialization.current = () => {
+      window.clearTimeout(reconnectTimer);
+      setLoading(true);
+      initialize();
+    };
     initialize();
     return () => {
       active = false;
       window.clearTimeout(reconnectTimer);
       window.clearTimeout(stableTimer);
+      window.clearInterval(summaryTimer);
+      retryInitialization.current = null;
       socket?.close(1000, "Page closed");
     };
   }, []);
+
+  async function refreshInningsSummary() {
+    try {
+      const response = await fetch(`${API}/matches/demo/innings-summary`);
+      if (!response.ok) throw new Error(`Could not load innings summary (HTTP ${response.status}).`);
+      setInningsSummary(await response.json());
+      setSummaryError("");
+      setSummaryLoading(false);
+    } catch (requestError) {
+      setSummaryError(requestError.message);
+      setSummaryLoading(false);
+    }
+  }
 
   async function refreshChat() {
     try {
@@ -314,6 +351,7 @@ export default function App() {
 
   return (
     <main className="shell">
+      <a className="skip-link" href="#main-content">Skip to match content</a>
       <header className="topbar">
         <a className="brand" href="/" aria-label="Krikbuzz home">
           <span className="brand-mark">K</span>
@@ -334,16 +372,18 @@ export default function App() {
         </div>
       </header>
 
-      <section className="hero">
+      <section className="hero" id="main-content">
         <div className="eyebrow"><span className="pulse" /> LIVE MATCH CENTRE</div>
         <h1>Every ball.<br /><span>Every moment.</span></h1>
         <p>A front-row seat to the game, wherever you are.</p>
       </section>
 
-      <section className="score-card" aria-label="Live scoreboard">
+      <section className="score-card" aria-label="Live scoreboard" aria-busy={loading}>
         <div className="match-heading">
           <div className="match-label"><span className="pulse" /> INTERNATIONAL · DEMO MATCH</div>
-          <span className="match-status">{connection === "live" ? "LIVE" : "RECONNECTING"}</span>
+          <span className="match-status" role="status" aria-live="polite">
+            {loading ? "LOADING" : connection === "live" ? "LIVE" : "RECONNECTING"}
+          </span>
         </div>
         <div className="teams">
           <div className="team">
@@ -351,7 +391,7 @@ export default function App() {
             <div><h2>{match?.homeTeam || "Harbour Hawks"}</h2><p>HOME</p></div>
           </div>
           <div className="score">
-            <strong>{match ? `${match.runs}/${match.wickets}` : "—/—"}</strong>
+            <strong aria-live="polite">{match ? `${match.runs}/${match.wickets}` : "—/—"}</strong>
             <span>OVERS {match?.overs || "0.0"} · RR {Number(match?.runRate || 0).toFixed(2)}</span>
           </div>
           <div className="team team-away">
@@ -359,8 +399,36 @@ export default function App() {
             <div><h2>{match?.awayTeam || "Valley Strikers"}</h2><p>AWAY</p></div>
           </div>
         </div>
-        <div className="innings-note"><span className="innings-dot" /> {match?.innings === 2 ? "2ND INNINGS" : "1ST INNINGS"}{match?.target ? ` · TARGET ${match.target}` : ""} <span className="note-divider">·</span> LIVE WEBSOCKET</div>
+        <div className="innings-note">
+          <span className="innings-dot" />
+          {loading ? "LOADING SCORE" : match?.innings === 2 ? "2ND INNINGS" : "1ST INNINGS"}
+          {match?.target ? ` · TARGET ${match.target}` : ""}
+          <span className="note-divider">·</span> LIVE WEBSOCKET
+        </div>
         {user?.role === "ADMIN" && <button className="admin-button" onClick={simulateBall}>Bowl one ball</button>}
+      </section>
+
+      <section className="innings-summary" aria-labelledby="innings-summary-title" aria-busy={summaryLoading}>
+        <div className="section-title">
+          <div><span className="section-kicker">INNINGS IN FOCUS</span><h2 id="innings-summary-title">Innings summary</h2></div>
+          {inningsSummary && <span className="feed-count">INNINGS {inningsSummary.innings} · {inningsSummary.runs}/{inningsSummary.wickets} · {inningsSummary.overs} OVERS</span>}
+        </div>
+        {summaryError ? (
+          <div className="summary-state" role="status">
+            {summaryError} <button type="button" className="quiet-button" onClick={refreshInningsSummary}>Retry</button>
+          </div>
+        ) : summaryLoading ? (
+          <p className="summary-state" role="status">Loading innings highlights…</p>
+        ) : (
+          <div className="highlight-grid">
+            {inningsSummary.highlights.map((highlight) => (
+              <article className="highlight-card" key={highlight.label}>
+                <span className="section-kicker">{highlight.label}</span>
+                <strong>{highlight.value}</strong>
+              </article>
+            ))}
+          </div>
+        )}
       </section>
 
       <div className="content-grid">
@@ -370,7 +438,11 @@ export default function App() {
             <span className="feed-count">{balls.length} RECENT</span>
           </div>
           <div className="feed-list">
-            {balls.length === 0 ? (
+            {balls.length === 0 && loading ? (
+              <div className="empty-feed" role="status">Loading the live ball feed…</div>
+            ) : balls.length === 0 && error ? (
+              <div className="empty-feed" role="status">The live feed is unavailable. Reconnecting…</div>
+            ) : balls.length === 0 ? (
               <div className="empty-feed">The first ball is on its way...</div>
             ) : balls.map((ball) => (
               <article className="ball-row" key={ball.seq}>
@@ -504,7 +576,12 @@ export default function App() {
           <span className="scoring-note">5 messages per 10 seconds</span>
         </article>
       </section>
-      {error && <div className="error-banner" role="alert">{error}</div>}
+      {error && (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          {!match && <button type="button" onClick={() => retryInitialization.current?.()}>Retry</button>}
+        </div>
+      )}
       <footer><span>KRiKBUZZ LIVE</span><span>MADE FOR THE LOVE OF THE GAME</span></footer>
     </main>
   );

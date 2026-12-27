@@ -99,7 +99,7 @@ public class GeminiLlmClient implements LlmClient {
 					""".formatted(objectMapper.writeValueAsString(question));
 			String result = generate(Map.of(
 					"contents", List.of(Map.of("parts", List.of(Map.of("text", prompt)))),
-					"generationConfig", Map.of("responseMimeType", "application/json"));
+					"generationConfig", Map.of("responseMimeType", "application/json")));
 			Map<String, Object> response = objectMapper.readValue(result, new TypeReference<>() {});
 			return response.get("function") instanceof String function
 					? Optional.of(function)

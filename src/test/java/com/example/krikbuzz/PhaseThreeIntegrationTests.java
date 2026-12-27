@@ -149,6 +149,19 @@ class PhaseThreeIntegrationTests {
 	}
 
 	@Test
+	void inningsSummaryReturnsThreeHighlightsFromSavedBalls() throws Exception {
+		ballService.bowl(matchId);
+
+		mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+						.get("/api/matches/{matchId}/innings-summary", matchId))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.innings").value(1))
+						.andExpect(jsonPath("$.overs").value("0.0"))
+				.andExpect(jsonPath("$.highlights.length()").value(3))
+				.andExpect(jsonPath("$.highlights[0].label").value("Top-scoring delivery"));
+	}
+
+	@Test
 	void askIsLimitedPerUserByTheDailyRedisCounter() throws Exception {
 		for (int request = 0; request < 20; request++) {
 			mockMvc.perform(post("/api/matches/{matchId}/ask", matchId)
