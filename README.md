@@ -31,7 +31,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 ```
 
 ## Test login
-Fan: `DEMO_EMAIL` / `DEMO_PASSWORD`
+Fan: `abc@gmail.com` / `1234567890`
 
 ## Feature status
 - Sign up, login, fan and admin roles
